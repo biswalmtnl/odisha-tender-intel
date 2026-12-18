@@ -52,7 +52,7 @@ SMTP_PORT=587
 SMTP_USER=your-mailbox@gmail.com
 SMTP_PASSWORD=your-mailbox-app-password
 EMAIL_FROM=your-mailbox@gmail.com
-EMAIL_TO=recipient1@example.com,recipient2@example.com
+EMAIL_TO=biswal.soumya@powergrid.in,recipient2@example.com
 ```
 
 `EMAIL_TO` can be a comma-separated list. Configure SMTP provider policies to permit outbound mail. For Gmail, use an app password where available, not your account password.
