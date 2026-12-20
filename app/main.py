@@ -1,0 +1,172 @@
+import os, csv, io, smtplib, secrets, logging
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from typing import Optional
+import requests
+from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from sqlalchemy import create_engine, String, Text, DateTime, Integer, select, desc
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from apscheduler.schedulers.background import BackgroundScheduler
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("tender-intel")
+app = FastAPI(title="Odisha ILL & Telecom Tender Intelligence", version="1.0.0")
+security = HTTPBasic()
+
+def database_url():
+    url = os.getenv("DATABASE_URL", "sqlite:////data/tenders.db")
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif url.startswith("postgresql://") and "+" not in url.split("://")[0]:
+        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+    return url
+
+DB_URL = database_url()
+connect_args = {"check_same_thread": False} if DB_URL.startswith("sqlite") else {}
+engine = create_engine(DB_URL, connect_args=connect_args, pool_pre_ping=True)
+Session = sessionmaker(bind=engine, expire_on_commit=False)
+
+class Base(DeclarativeBase): pass
+class Tender(Base):
+    __tablename__ = "tenders"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(1000), index=True)
+    organization: Mapped[str] = mapped_column(String(500), default="Unknown")
+    location: Mapped[str] = mapped_column(String(300), default="Odisha")
+    published: Mapped[str] = mapped_column(String(100), default="")
+    deadline: Mapped[str] = mapped_column(String(100), default="")
+    url: Mapped[str] = mapped_column(String(2000), unique=True)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(100), default="Telecom")
+    relevance: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str] = mapped_column(String(100), default="Web discovery")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+Base.metadata.create_all(engine)
+
+KEYWORDS = {
+ "ILL": ["internet leased line", "ill", "leased line", "bandwidth", "100 mbps", "200 mbps", "300 mbps"],
+ "WAN/MPLS": ["mpls", "wan", "sd-wan", "vpn", "network connectivity"],
+ "OFC/OPGW": ["ofc", "optical fibre", "optical fiber", "opgw", "fiber cable", "fibre cable", "dark fiber", "duct"],
+ "Telecom": ["telecom", "lan", "wifi", "wi-fi", "router", "switch", "sip trunk", "voip", "vsat", "noc"],
+ "Data Centre": ["data centre", "data center", "disaster recovery", "dc dr", "cloud hosting", "server hosting"]
+}
+ODISHA_TERMS = ["odisha", "orissa", "bhubaneswar", "cuttack", "rourkela", "sambalpur", "berhampur", "jajpur", "paradip", "talcher", "angul", "jharsuguda", "balasore", "koraput"]
+
+def classify(text):
+    value = (text or "").lower()
+    score = sum(3 for words in KEYWORDS.values() for word in words if word in value)
+    score += 2 if any(x in value for x in ODISHA_TERMS) else 0
+    category = next((k for k, words in KEYWORDS.items() if any(w in value for w in words)), "Telecom")
+    return min(score, 100), category
+
+def auth(creds: HTTPBasicCredentials = Depends(security)):
+    user = os.getenv("ADMIN_USER", "admin")
+    password = os.getenv("ADMIN_PASSWORD", "")
+    if not password:
+        raise HTTPException(status_code=503, detail="Set ADMIN_PASSWORD in Render environment variables.")
+    if not (secrets.compare_digest(creds.username, user) and secrets.compare_digest(creds.password, password)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials", headers={"WWW-Authenticate":"Basic"})
+    return creds.username
+
+def add_result(item):
+    title = str(item.get("title") or "").strip()
+    url = str(item.get("url") or "").strip()
+    if not title or not url or not url.startswith(("https://", "http://")): return False
+    blob = " ".join([title, str(item.get("content") or ""), str(item.get("snippet") or "")])
+    score, category = classify(blob)
+    with Session() as db:
+        if db.scalar(select(Tender).where(Tender.url == url)): return False
+        db.add(Tender(title=title[:1000], organization=str(item.get("organization") or item.get("source") or "Unknown")[:500],
+          location="Odisha" if any(x in blob.lower() for x in ODISHA_TERMS) else "India",
+          published=str(item.get("published_date") or ""), deadline="", url=url,
+          summary=str(item.get("content") or item.get("snippet") or "")[:5000],
+          category=category, relevance=score, source="Tavily"))
+        db.commit()
+    return True
+
+SEARCHES = [
+ "site:*.odisha.gov.in tender internet leased line OR bandwidth OR MPLS OR telecom",
+ "Odisha government tender OFC optical fibre OPGW network connectivity",
+ "Odisha PSU tender LAN WiFi router switch SIP trunk data centre",
+ "Odisha tender internet connectivity leased line 100 Mbps 200 Mbps 300 Mbps",
+ "Odisha e procurement telecom networking fiber optic tender"
+]
+
+def discover():
+    key = os.getenv("TAVILY_API_KEY", "")
+    if not key:
+        log.warning("TAVILY_API_KEY not configured; discovery skipped")
+        return 0
+    added = 0
+    for query in SEARCHES:
+        try:
+            resp = requests.post("https://api.tavily.com/search",
+              json={"api_key":key,"query":query,"search_depth":"advanced","max_results":10,"include_answer":False},
+              timeout=45)
+            resp.raise_for_status()
+            for item in resp.json().get("results", []):
+                if add_result(item): added += 1
+        except Exception:
+            log.exception("Search failed for %s", query)
+    log.info("Discovery completed; %s new records", added)
+    return added
+
+def send_report():
+    host=os.getenv("SMTP_HOST"); user=os.getenv("SMTP_USER"); password=os.getenv("SMTP_PASSWORD")
+    recipient=os.getenv("EMAIL_TO")
+    if not all([host, user, password, recipient]):
+        log.warning("SMTP settings incomplete; email report skipped")
+        return False
+    with Session() as db:
+        rows=list(db.scalars(select(Tender).order_by(desc(Tender.relevance), desc(Tender.created_at)).limit(500)))
+    output=io.StringIO(); writer=csv.writer(output)
+    writer.writerow(["Title","Organization","Location","Published","Deadline","Category","Relevance","URL","Summary"])
+    for x in rows: writer.writerow([x.title,x.organization,x.location,x.published,x.deadline,x.category,x.relevance,x.url,x.summary])
+    msg=EmailMessage(); msg["Subject"]="Odisha ILL & Telecom Tender Intelligence - "+datetime.now().strftime("%d-%m-%Y")
+    msg["From"]=os.getenv("EMAIL_FROM",user); msg["To"]=recipient
+    msg.set_content(f"Attached are {len(rows)} discovered tender leads. Verify every opportunity on its official tender portal before bidding.")
+    msg.add_attachment(output.getvalue().encode(), maintype="text", subtype="csv", filename="odisha_tender_leads.csv")
+    with smtplib.SMTP(host, int(os.getenv("SMTP_PORT","587")), timeout=30) as server:
+        server.starttls(); server.login(user,password); server.send_message(msg)
+    return True
+
+@app.on_event("startup")
+def startup():
+    if os.getenv("ENABLE_SCHEDULER","true").lower() == "true":
+        scheduler=BackgroundScheduler(timezone="Asia/Kolkata")
+        scheduler.add_job(discover,"cron",hour=8,minute=20,id="daily_discovery",replace_existing=True, max_instances=1)
+        scheduler.add_job(send_report,"cron",hour=8,minute=30,id="daily_report",replace_existing=True, max_instances=1)
+        scheduler.start()
+        app.state.scheduler=scheduler
+
+@app.get("/health")
+def health():
+    with Session() as db: db.execute(select(Tender.id).limit(1))
+    return {"status":"ok","service":"odisha-tender-intel","time":datetime.now(timezone.utc).isoformat()}
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard(user: str = Depends(auth)):
+    with Session() as db:
+        rows=list(db.scalars(select(Tender).order_by(desc(Tender.relevance),desc(Tender.created_at)).limit(100)))
+        total=db.scalar(select(Tender.id)) if False else len(list(db.scalars(select(Tender.id))))
+    body="".join(f'<tr><td><a href="{r.url}" target="_blank" rel="noopener">{r.title}</a><small>{r.organization} · {r.location}</small></td><td>{r.category}</td><td>{r.relevance}</td><td>{r.deadline or "—"}</td></tr>' for r in rows)
+    return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Odisha Tender Intel</title><style>
+    body{{font:15px Arial;background:#f4f6f9;color:#172033;margin:0}}header{{background:#102a43;color:white;padding:22px}}main{{max-width:1100px;margin:24px auto;padding:0 16px}}.card{{background:white;padding:18px;border-radius:12px;margin-bottom:16px;box-shadow:0 2px 8px #0001}}button,a.btn{{background:#1261a0;color:white;border:0;padding:10px 14px;border-radius:7px;cursor:pointer;text-decoration:none}}table{{width:100%;border-collapse:collapse}}td,th{{padding:12px;border-bottom:1px solid #e5eaf0;text-align:left}}small{{display:block;color:#68778a;margin-top:5px}}.muted{{color:#68778a}}@media(max-width:650px){{td,th{{padding:8px;font-size:13px}}}}</style></head><body><header><h2>Odisha ILL & Telecom Tender Intelligence</h2><div>Daily opportunity discovery · India Standard Time</div></header><main><div class="card"><h3>{total} tender leads stored</h3><p class="muted">Showing latest {len(rows)} records. Relevance is a keyword score, not a bid recommendation.</p><button onclick="run()">Run discovery now</button> <a class="btn" href="/export.csv">Export CSV</a><p id="status"></p></div><div class="card"><table><thead><tr><th>Opportunity</th><th>Category</th><th>Score</th><th>Deadline</th></tr></thead><tbody>{body or '<tr><td colspan="4">No leads yet. Configure TAVILY_API_KEY and run discovery.</td></tr>'}</tbody></table></div><p class="muted">Discovery results are leads only. Always verify tender notice, eligibility, corrigenda and deadlines on the issuing authority's official portal.</p></main><script>async function run(){{let s=document.getElementById('status');s.textContent='Discovery running…';try{{let r=await fetch('/api/discover',{{method:'POST'}});let j=await r.json();s.textContent=JSON.stringify(j);setTimeout(()=>location.reload(),1500)}}catch(e){{s.textContent='Request failed: '+e}}}}</script></body></html>"""
+
+@app.post("/api/discover")
+def api_discover(user: str = Depends(auth)):
+    return {"new_records":discover(),"status":"completed"}
+
+@app.get("/export.csv")
+def export_csv(user: str = Depends(auth)):
+    with Session() as db: rows=list(db.scalars(select(Tender).order_by(desc(Tender.relevance),desc(Tender.created_at))))
+    out=io.StringIO(); w=csv.writer(out); w.writerow(["Title","Organization","Location","Published","Deadline","Category","Relevance","URL","Summary"])
+    for x in rows: w.writerow([x.title,x.organization,x.location,x.published,x.deadline,x.category,x.relevance,x.url,x.summary])
+    return StreamingResponse(iter([out.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=odisha_tender_leads.csv"})
+
+@app.post("/api/email-report")
+def api_email(user: str = Depends(auth)):
+    return {"sent":send_report()}
