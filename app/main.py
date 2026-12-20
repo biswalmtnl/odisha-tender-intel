@@ -1,5 +1,6 @@
 import os, csv, io, smtplib, secrets, logging, re
 from datetime import datetime, timezone, date
+from zoneinfo import ZoneInfo
 from dateutil import parser as date_parser
 from email.message import EmailMessage
 from typing import Optional
@@ -110,7 +111,7 @@ def is_active_tender(tender):
         return False
     try:
         closing = date_parser.parse(tender.deadline, dayfirst=True).date()
-        return closing >= datetime.now().date()
+        return closing >= datetime.now(ZoneInfo("Asia/Kolkata")).date()
     except (ValueError, TypeError, OverflowError):
         return False
 
