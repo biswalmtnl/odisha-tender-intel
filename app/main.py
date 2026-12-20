@@ -1,5 +1,6 @@
-import os, csv, io, smtplib, secrets, logging
-from datetime import datetime, timezone
+import os, csv, io, smtplib, secrets, logging, re
+from datetime import datetime, timezone, date
+from dateutil import parser as date_parser
 from email.message import EmailMessage
 from typing import Optional
 import requests
@@ -71,6 +72,51 @@ def auth(creds: HTTPBasicCredentials = Depends(security)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials", headers={"WWW-Authenticate":"Basic"})
     return creds.username
 
+def extract_deadline(item):
+    # Only treat a tender as active when a future submission/closing date is known.
+    for field in ("deadline", "closing_date", "submission_deadline", "bid_submission_end_date", "last_date"):
+        value = item.get(field)
+        if value:
+            try:
+                parsed = date_parser.parse(str(value), dayfirst=True, fuzzy=True)
+                return parsed.date().isoformat()
+            except (ValueError, TypeError, OverflowError):
+                pass
+    text = " ".join(str(item.get(k) or "") for k in ("title", "content", "snippet"))
+    patterns = [
+        r"(?:bid|tender|online)?\\s*(?:submission|closing|end)\\s*(?:date|deadline)?\\s*[:\\-]?\\s*([^.;\\n]{0,70})",
+        r"(?:last date|due date|deadline)\\s*(?:for\\s+(?:submission|bid))?\\s*[:\\-]?\\s*([^.;\\n]{0,70})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            candidate = match.group(1)
+            date_match = re.search(r"(\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s+[A-Za-z]{3,9}\\s+\\d{4})", candidate)
+            if date_match:
+                try:
+                    return date_parser.parse(date_match.group(1), dayfirst=True).date().isoformat()
+                except (ValueError, TypeError, OverflowError):
+                    pass
+    return ""
+
+def is_active_tender(tender):
+    text = " ".join((tender.title or "", tender.summary or "")).lower()
+    closed_markers = ("tender cancelled", "tender canceled", "tender withdrawn",
+                      "bid opening completed", "contract awarded", "work awarded",
+                      "submission closed", "tender closed", "archived")
+    if any(marker in text for marker in closed_markers):
+        return False
+    if not tender.deadline:
+        return False
+    try:
+        closing = date_parser.parse(tender.deadline, dayfirst=True).date()
+        return closing >= datetime.now().date()
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+def active_rows(rows):
+    return [row for row in rows if is_active_tender(row)]
+
 def add_result(item):
     title = str(item.get("title") or "").strip()
     url = str(item.get("url") or "").strip()
@@ -81,7 +127,7 @@ def add_result(item):
         if db.scalar(select(Tender).where(Tender.url == url)): return False
         db.add(Tender(title=title[:1000], organization=str(item.get("organization") or item.get("source") or "Unknown")[:500],
           location="Odisha" if any(x in blob.lower() for x in ODISHA_TERMS) else "India",
-          published=str(item.get("published_date") or ""), deadline="", url=url,
+          published=str(item.get("published_date") or ""), deadline=extract_deadline(item), url=url,
           summary=str(item.get("content") or item.get("snippet") or "")[:5000],
           category=category, relevance=score, source="Tavily"))
         db.commit()
@@ -121,7 +167,7 @@ def send_report():
         log.warning("SMTP settings incomplete; email report skipped")
         return False
     with Session() as db:
-        rows=list(db.scalars(select(Tender).order_by(desc(Tender.relevance), desc(Tender.created_at)).limit(500)))
+        rows=active_rows(list(db.scalars(select(Tender).order_by(desc(Tender.relevance), desc(Tender.created_at)))))
     output=io.StringIO(); writer=csv.writer(output)
     writer.writerow(["Title","Organization","Location","Published","Deadline","Category","Relevance","URL","Summary"])
     for x in rows: writer.writerow([x.title,x.organization,x.location,x.published,x.deadline,x.category,x.relevance,x.url,x.summary])
@@ -154,7 +200,7 @@ def dashboard(user: str = Depends(auth)):
         total=db.scalar(select(Tender.id)) if False else len(list(db.scalars(select(Tender.id))))
     body="".join(f'<tr><td><a href="{r.url}" target="_blank" rel="noopener">{r.title}</a><small>{r.organization} · {r.location}</small></td><td>{r.category}</td><td>{r.relevance}</td><td>{r.deadline or "—"}</td></tr>' for r in rows)
     return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Odisha Tender Intel</title><style>
-    body{{font:15px Arial;background:#f4f6f9;color:#172033;margin:0}}header{{background:#102a43;color:white;padding:22px}}main{{max-width:1100px;margin:24px auto;padding:0 16px}}.card{{background:white;padding:18px;border-radius:12px;margin-bottom:16px;box-shadow:0 2px 8px #0001}}button,a.btn{{background:#1261a0;color:white;border:0;padding:10px 14px;border-radius:7px;cursor:pointer;text-decoration:none}}table{{width:100%;border-collapse:collapse}}td,th{{padding:12px;border-bottom:1px solid #e5eaf0;text-align:left}}small{{display:block;color:#68778a;margin-top:5px}}.muted{{color:#68778a}}@media(max-width:650px){{td,th{{padding:8px;font-size:13px}}}}</style></head><body><header><h2>Odisha ILL & Telecom Tender Intelligence</h2><div>Daily opportunity discovery · India Standard Time</div></header><main><div class="card"><h3>{total} tender leads stored</h3><p class="muted">Showing latest {len(rows)} records. Relevance is a keyword score, not a bid recommendation.</p><button onclick="run()">Run discovery now</button> <a class="btn" href="/export.csv">Export CSV</a><p id="status"></p></div><div class="card"><table><thead><tr><th>Opportunity</th><th>Category</th><th>Score</th><th>Deadline</th></tr></thead><tbody>{body or '<tr><td colspan="4">No leads yet. Configure TAVILY_API_KEY and run discovery.</td></tr>'}</tbody></table></div><p class="muted">Discovery results are leads only. Always verify tender notice, eligibility, corrigenda and deadlines on the issuing authority's official portal.</p></main><script>async function run(){{let s=document.getElementById('status');s.textContent='Discovery running…';try{{let r=await fetch('/api/discover',{{method:'POST'}});let j=await r.json();s.textContent=JSON.stringify(j);setTimeout(()=>location.reload(),1500)}}catch(e){{s.textContent='Request failed: '+e}}}}</script></body></html>"""
+    body{{font:15px Arial;background:#f4f6f9;color:#172033;margin:0}}header{{background:#102a43;color:white;padding:22px}}main{{max-width:1100px;margin:24px auto;padding:0 16px}}.card{{background:white;padding:18px;border-radius:12px;margin-bottom:16px;box-shadow:0 2px 8px #0001}}button,a.btn{{background:#1261a0;color:white;border:0;padding:10px 14px;border-radius:7px;cursor:pointer;text-decoration:none}}table{{width:100%;border-collapse:collapse}}td,th{{padding:12px;border-bottom:1px solid #e5eaf0;text-align:left}}small{{display:block;color:#68778a;margin-top:5px}}.muted{{color:#68778a}}@media(max-width:650px){{td,th{{padding:8px;font-size:13px}}}}</style></head><body><header><h2>Odisha ILL & Telecom Tender Intelligence</h2><div>Daily opportunity discovery · India Standard Time</div></header><main><div class="card"><h3>{total} tender leads stored</h3><p class="muted">Showing {len(rows)} active records with a confirmed future deadline. Leads without a verifiable deadline are excluded. Relevance is a keyword score, not a bid recommendation.</p><button onclick="run()">Run discovery now</button> <a class="btn" href="/export.csv">Export CSV</a><p id="status"></p></div><div class="card"><table><thead><tr><th>Opportunity</th><th>Category</th><th>Score</th><th>Deadline</th></tr></thead><tbody>{body or '<tr><td colspan="4">No leads yet. Configure TAVILY_API_KEY and run discovery.</td></tr>'}</tbody></table></div><p class="muted">Discovery results are leads only. Always verify tender notice, eligibility, corrigenda and deadlines on the issuing authority's official portal.</p></main><script>async function run(){{let s=document.getElementById('status');s.textContent='Discovery running…';try{{let r=await fetch('/api/discover',{{method:'POST'}});let j=await r.json();s.textContent=JSON.stringify(j);setTimeout(()=>location.reload(),1500)}}catch(e){{s.textContent='Request failed: '+e}}}}</script></body></html>"""
 
 @app.post("/api/discover")
 def api_discover(user: str = Depends(auth)):
