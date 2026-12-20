@@ -16,7 +16,7 @@ app = FastAPI(title="Odisha ILL & Telecom Tender Intelligence", version="1.0.0")
 security = HTTPBasic()
 
 def database_url():
-    url = os.getenv("DATABASE_URL", "sqlite:////data/tenders.db")
+    url = os.getenv("DATABASE_URL", "sqlite:////srv/app/data/tenders.db")
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql+psycopg://", 1)
     elif url.startswith("postgresql://") and "+" not in url.split("://")[0]:
