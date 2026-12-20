@@ -8,7 +8,7 @@ import requests
 from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from sqlalchemy import create_engine, String, Text, DateTime, Integer, select, desc
+from sqlalchemy import create_engine, String, Text, DateTime, Integer, select, desc, text as sql_text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -44,9 +44,21 @@ class Tender(Base):
     category: Mapped[str] = mapped_column(String(100), default="Telecom")
     relevance: Mapped[int] = mapped_column(Integer, default=0)
     source: Mapped[str] = mapped_column(String(100), default="Web discovery")
+    status: Mapped[str] = mapped_column(String(20), default="inactive", index=True)
+    status_updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 Base.metadata.create_all(engine)
+
+def migrate_tender_status_schema():
+    columns = {column["name"] for column in __import__("sqlalchemy").inspect(engine).get_columns("tenders")}
+    with engine.begin() as conn:
+        if "status" not in columns:
+            conn.execute(sql_text("ALTER TABLE tenders ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'inactive'"))
+        if "status_updated_at" not in columns:
+            conn.execute(sql_text("ALTER TABLE tenders ADD COLUMN status_updated_at TIMESTAMP"))
+
+migrate_tender_status_schema()
 
 KEYWORDS = {
  "ILL": ["internet leased line", "ill", "leased line", "bandwidth", "100 mbps", "200 mbps", "300 mbps"],
@@ -100,23 +112,45 @@ def extract_deadline(item):
                     pass
     return ""
 
-def is_active_tender(tender):
-    text = " ".join((tender.title or "", tender.summary or "")).lower()
-    closed_markers = ("tender cancelled", "tender canceled", "tender withdrawn",
-                      "bid opening completed", "contract awarded", "work awarded",
-                      "submission closed", "tender closed", "archived")
-    if any(marker in text for marker in closed_markers):
-        return False
-    if not tender.deadline:
-        return False
+CLOSED_MARKERS = ("tender cancelled", "tender canceled", "tender withdrawn",
+                  "bid opening completed", "contract awarded", "work awarded",
+                  "submission closed", "tender closed", "archived")
+
+def tender_status(title, summary, deadline):
+    text_value = " ".join((title or "", summary or "")).lower()
+    if any(marker in text_value for marker in CLOSED_MARKERS):
+        return "inactive"
+    if not deadline:
+        return "inactive"
     try:
-        closing = date_parser.parse(tender.deadline, dayfirst=True).date()
-        return closing >= datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        closing = date_parser.parse(str(deadline), dayfirst=True).date()
+        return "active" if closing >= datetime.now(ZoneInfo("Asia/Kolkata")).date() else "inactive"
     except (ValueError, TypeError, OverflowError):
-        return False
+        return "inactive"
+
+def is_active_tender(tender):
+    return tender.status == "active"
 
 def active_rows(rows):
     return [row for row in rows if is_active_tender(row)]
+
+def refresh_tender_status():
+    # Recalculate status without deleting historical tender records.
+    changed = 0
+    with Session() as db:
+        rows = list(db.scalars(select(Tender)))
+        now = datetime.now(timezone.utc)
+        for tender in rows:
+            new_status = tender_status(tender.title, tender.summary, tender.deadline)
+            if tender.status != new_status:
+                tender.status = new_status
+                tender.status_updated_at = now
+                changed += 1
+            elif tender.status_updated_at is None:
+                tender.status_updated_at = now
+        db.commit()
+    log.info("Tender status refresh completed; %s records changed", changed)
+    return changed
 
 def add_result(item):
     title = str(item.get("title") or "").strip()
@@ -126,10 +160,12 @@ def add_result(item):
     score, category = classify(blob)
     with Session() as db:
         if db.scalar(select(Tender).where(Tender.url == url)): return False
+        deadline = extract_deadline(item)
+        summary = str(item.get("content") or item.get("snippet") or "")[:5000]
         db.add(Tender(title=title[:1000], organization=str(item.get("organization") or item.get("source") or "Unknown")[:500],
           location="Odisha" if any(x in blob.lower() for x in ODISHA_TERMS) else "India",
-          published=str(item.get("published_date") or ""), deadline=extract_deadline(item), url=url,
-          summary=str(item.get("content") or item.get("snippet") or "")[:5000],
+          published=str(item.get("published_date") or ""), deadline=deadline, status=tender_status(title, summary, deadline), status_updated_at=datetime.now(timezone.utc), url=url,
+          summary=summary,
           category=category, relevance=score, source="Tavily"))
         db.commit()
     return True
@@ -184,9 +220,11 @@ def send_report():
 def startup():
     if os.getenv("ENABLE_SCHEDULER","true").lower() == "true":
         scheduler=BackgroundScheduler(timezone="Asia/Kolkata")
+        scheduler.add_job(refresh_tender_status,"cron",hour=8,minute=15,id="daily_status_refresh",replace_existing=True, max_instances=1)
         scheduler.add_job(discover,"cron",hour=8,minute=20,id="daily_discovery",replace_existing=True, max_instances=1)
         scheduler.add_job(send_report,"cron",hour=8,minute=30,id="daily_report",replace_existing=True, max_instances=1)
         scheduler.start()
+        refresh_tender_status()
         app.state.scheduler=scheduler
 
 @app.get("/health")
