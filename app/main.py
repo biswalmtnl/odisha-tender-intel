@@ -196,8 +196,9 @@ def health():
 @app.get("/", response_class=HTMLResponse)
 def dashboard(user: str = Depends(auth)):
     with Session() as db:
-        rows=list(db.scalars(select(Tender).order_by(desc(Tender.relevance),desc(Tender.created_at)).limit(100)))
-        total=db.scalar(select(Tender.id)) if False else len(list(db.scalars(select(Tender.id))))
+        all_rows=list(db.scalars(select(Tender).order_by(desc(Tender.relevance),desc(Tender.created_at))))
+        rows=active_rows(all_rows)[:100]
+        total=len(active_rows(all_rows))
     body="".join(f'<tr><td><a href="{r.url}" target="_blank" rel="noopener">{r.title}</a><small>{r.organization} · {r.location}</small></td><td>{r.category}</td><td>{r.relevance}</td><td>{r.deadline or "—"}</td></tr>' for r in rows)
     return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Odisha Tender Intel</title><style>
     body{{font:15px Arial;background:#f4f6f9;color:#172033;margin:0}}header{{background:#102a43;color:white;padding:22px}}main{{max-width:1100px;margin:24px auto;padding:0 16px}}.card{{background:white;padding:18px;border-radius:12px;margin-bottom:16px;box-shadow:0 2px 8px #0001}}button,a.btn{{background:#1261a0;color:white;border:0;padding:10px 14px;border-radius:7px;cursor:pointer;text-decoration:none}}table{{width:100%;border-collapse:collapse}}td,th{{padding:12px;border-bottom:1px solid #e5eaf0;text-align:left}}small{{display:block;color:#68778a;margin-top:5px}}.muted{{color:#68778a}}@media(max-width:650px){{td,th{{padding:8px;font-size:13px}}}}</style></head><body><header><h2>Odisha ILL & Telecom Tender Intelligence</h2><div>Daily opportunity discovery · India Standard Time</div></header><main><div class="card"><h3>{total} tender leads stored</h3><p class="muted">Showing {len(rows)} active records with a confirmed future deadline. Leads without a verifiable deadline are excluded. Relevance is a keyword score, not a bid recommendation.</p><button onclick="run()">Run discovery now</button> <a class="btn" href="/export.csv">Export CSV</a><p id="status"></p></div><div class="card"><table><thead><tr><th>Opportunity</th><th>Category</th><th>Score</th><th>Deadline</th></tr></thead><tbody>{body or '<tr><td colspan="4">No leads yet. Configure TAVILY_API_KEY and run discovery.</td></tr>'}</tbody></table></div><p class="muted">Discovery results are leads only. Always verify tender notice, eligibility, corrigenda and deadlines on the issuing authority's official portal.</p></main><script>async function run(){{let s=document.getElementById('status');s.textContent='Discovery running…';try{{let r=await fetch('/api/discover',{{method:'POST'}});let j=await r.json();s.textContent=JSON.stringify(j);setTimeout(()=>location.reload(),1500)}}catch(e){{s.textContent='Request failed: '+e}}}}</script></body></html>"""
@@ -208,7 +209,7 @@ def api_discover(user: str = Depends(auth)):
 
 @app.get("/export.csv")
 def export_csv(user: str = Depends(auth)):
-    with Session() as db: rows=list(db.scalars(select(Tender).order_by(desc(Tender.relevance),desc(Tender.created_at))))
+    with Session() as db: rows=active_rows(list(db.scalars(select(Tender).order_by(desc(Tender.relevance),desc(Tender.created_at)))))
     out=io.StringIO(); w=csv.writer(out); w.writerow(["Title","Organization","Location","Published","Deadline","Category","Relevance","URL","Summary"])
     for x in rows: w.writerow([x.title,x.organization,x.location,x.published,x.deadline,x.category,x.relevance,x.url,x.summary])
     return StreamingResponse(iter([out.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=odisha_tender_leads.csv"})
