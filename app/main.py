@@ -170,31 +170,37 @@ def add_result(item):
         db.commit()
     return True
 
-SEARCHES = [
- "site:*.odisha.gov.in tender internet leased line OR bandwidth OR MPLS OR telecom",
- "Odisha government tender OFC optical fibre OPGW network connectivity",
- "Odisha PSU tender LAN WiFi router switch SIP trunk data centre",
- "Odisha tender internet connectivity leased line 100 Mbps 200 Mbps 300 Mbps",
- "Odisha e procurement telecom networking fiber optic tender"
-]
+from app.sources import build_queries, ORG_SEEDS, PORTALS
 
 def discover():
     key = os.getenv("TAVILY_API_KEY", "")
     if not key:
         log.warning("TAVILY_API_KEY not configured; discovery skipped")
         return 0
+    queries = build_queries()
+    cap = max(1, int(os.getenv("MAX_SEARCH_QUERIES_PER_RUN", "80")))
+    max_results = max(1, min(20, int(os.getenv("MAX_RESULTS_PER_QUERY", "8"))))
+    offset = int(os.getenv("QUERY_ROTATION_OFFSET", "0"))
+    selected = [queries[(offset + i) % len(queries)] for i in range(min(cap, len(queries)))]
     added = 0
-    for query in SEARCHES:
+    searched = 0
+    for query in selected:
         try:
             resp = requests.post("https://api.tavily.com/search",
-              json={"api_key":key,"query":query,"search_depth":"advanced","max_results":10,"include_answer":False},
+              json={"api_key": key, "query": query, "search_depth": "advanced",
+                    "max_results": max_results, "include_answer": False,
+                    "include_raw_content": True},
               timeout=45)
             resp.raise_for_status()
+            searched += 1
             for item in resp.json().get("results", []):
-                if add_result(item): added += 1
+                item.setdefault("source", query.split()[0] if query.startswith("site:") else "Web discovery")
+                if add_result(item):
+                    added += 1
         except Exception:
             log.exception("Search failed for %s", query)
-    log.info("Discovery completed; %s new records", added)
+    log.info("Discovery completed: %s/%s queries, %s new records; %s portal families, %s organisation seeds",
+             searched, len(selected), added, len(PORTALS), len(ORG_SEEDS))
     return added
 
 def send_report():
@@ -221,7 +227,7 @@ def startup():
     if os.getenv("ENABLE_SCHEDULER","true").lower() == "true":
         scheduler=BackgroundScheduler(timezone="Asia/Kolkata")
         scheduler.add_job(refresh_tender_status,"cron",hour=8,minute=15,id="daily_status_refresh",replace_existing=True, max_instances=1)
-        scheduler.add_job(discover,"cron",hour=8,minute=20,id="daily_discovery",replace_existing=True, max_instances=1)
+        scheduler.add_job(discover,"interval",hours=max(1, int(os.getenv("DISCOVERY_INTERVAL_HOURS", "4"))),id="scheduled_discovery",replace_existing=True,max_instances=1,coalesce=True)
         scheduler.add_job(send_report,"cron",hour=8,minute=30,id="daily_report",replace_existing=True, max_instances=1)
         scheduler.start()
         refresh_tender_status()
