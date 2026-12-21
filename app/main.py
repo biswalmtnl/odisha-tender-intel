@@ -180,7 +180,10 @@ def discover():
     queries = build_queries()
     cap = max(1, int(os.getenv("MAX_SEARCH_QUERIES_PER_RUN", "80")))
     max_results = max(1, min(20, int(os.getenv("MAX_RESULTS_PER_QUERY", "8"))))
-    offset = int(os.getenv("QUERY_ROTATION_OFFSET", "0"))
+    interval_hours = max(1, int(os.getenv("DISCOVERY_INTERVAL_HOURS", "4")))
+    # Advance one query batch each interval so the full catalogue rotates.
+    cycle = int(datetime.now(timezone.utc).timestamp() // (interval_hours * 3600))
+    offset = (cycle * cap) % len(queries)
     selected = [queries[(offset + i) % len(queries)] for i in range(min(cap, len(queries)))]
     added = 0
     searched = 0
